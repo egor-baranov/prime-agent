@@ -1,6 +1,6 @@
 //! ACP wire types: the method surface, `session/update` payload shapes,
 //! and prompt-block parsing. The served surface is the TS product's plus
-//! the stable `session/list` and `session/load`; other ACP-spec methods
+//! the stable `session/list`, `session/load` and `session/delete`; other ACP-spec methods
 //! (`session/resume`, `session/read`, `session/clone`, cwd adoption) are
 //! not served.
 
@@ -45,6 +45,7 @@ pub struct McpCapabilities {
 pub struct SessionCapabilities {
     pub close: CloseCapability,
     pub list: ListCapability,
+    pub delete: DeleteCapability,
 }
 
 /// `{}`: present means `session/close` is served.
@@ -54,6 +55,10 @@ pub struct CloseCapability {}
 /// `{}`: present means `session/list` is served.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
 pub struct ListCapability {}
+
+/// `{}`: present means `session/delete` is served.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Default)]
+pub struct DeleteCapability {}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -237,6 +242,12 @@ pub enum AcpSessionUpdate {
         #[serde(rename = "configOptions")]
         config_options: Vec<super::config_options::SessionConfigOption>,
     },
+    /// The slash commands a prompt can invoke.
+    #[serde(rename = "available_commands_update")]
+    AvailableCommandsUpdate {
+        #[serde(rename = "availableCommands")]
+        available_commands: Vec<AvailableCommand>,
+    },
     /// Context-window usage and cumulative session cost (ACP `UsageUpdate`).
     #[serde(rename = "usage_update")]
     UsageUpdate {
@@ -254,6 +265,21 @@ impl AcpSessionUpdate {
     pub fn to_bare_value(&self) -> Value {
         serde_json::to_value(self).expect("session updates serialize")
     }
+}
+
+/// One advertised slash command; `name` has no leading slash.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AvailableCommand {
+    pub name: String,
+    pub description: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub input: Option<AvailableCommandInput>,
+}
+
+/// The free-text input a command takes.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct AvailableCommandInput {
+    pub hint: String,
 }
 
 /// `{ "type": "text", "text": ... }`.
@@ -554,6 +580,7 @@ pub fn initialize_result(product_version: &str) -> InitializeResult {
             session_capabilities: SessionCapabilities {
                 close: CloseCapability::default(),
                 list: ListCapability::default(),
+                delete: DeleteCapability::default(),
             },
         },
         agent_info: AgentInfo {
@@ -586,7 +613,7 @@ mod tests {
                     "loadSession": true,
                     "promptCapabilities": { "image": true, "embeddedContext": true },
                     "mcpCapabilities": { "http": true },
-                    "sessionCapabilities": { "close": {}, "list": {} },
+                    "sessionCapabilities": { "close": {}, "list": {}, "delete": {} },
                 },
                 "agentInfo": { "name": "prime-agent", "title": "Prime Agent", "version": "9.9.9" },
                 "_meta": {

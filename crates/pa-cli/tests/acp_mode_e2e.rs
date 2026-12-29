@@ -160,7 +160,8 @@ impl AcpChild {
     }
 
     /// Read frames until the request `id` answers; returns the answer with the notifications seen
-    /// before it, in order.
+    /// before it, in order. The command list follows `session/new` on its own schedule, so it is
+    /// left out.
     fn wait_response(&mut self, id: u64, timeout: Duration) -> (Value, Vec<Value>) {
         let deadline = Instant::now() + timeout;
         let mut notifications = Vec::new();
@@ -178,7 +179,9 @@ impl AcpChild {
                     {
                         return (frame, notifications);
                     }
-                    notifications.push(frame);
+                    if !is_command_list(&frame) {
+                        notifications.push(frame);
+                    }
                 }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
                     panic!("timed out waiting for response {id}")
@@ -298,6 +301,10 @@ impl Drop for AcpChild {
     }
 }
 
+fn is_command_list(frame: &Value) -> bool {
+    frame["params"]["update"]["sessionUpdate"] == "available_commands_update"
+}
+
 fn initialize_params() -> Value {
     json!({
         "protocolVersion": 1,
@@ -338,7 +345,7 @@ fn acp_initialize_matches_the_ts_golden() {
     );
     assert_eq!(
         capabilities["sessionCapabilities"],
-        json!({ "close": {}, "list": {} })
+        json!({ "close": {}, "list": {}, "delete": {} })
     );
     // ACP MCP server admission is served, so the http capability is advertised.
     assert_eq!(capabilities["mcpCapabilities"], json!({ "http": true }));
@@ -461,6 +468,8 @@ fn acp_prompt_chunk_carries_the_assistant_message_id() {
         .as_str()
         .unwrap()
         .to_string();
+    // The command list takes event sequence 1.
+    client.wait_frame(TIMEOUT, is_command_list);
 
     let prompt = client.request(
         "session/prompt",
@@ -481,7 +490,7 @@ fn acp_prompt_chunk_carries_the_assistant_message_id() {
     );
     assert_eq!(
         chunk["params"]["update"]["_meta"]["ai.primeintellect.prime-agent"],
-        json!({ "promptTurnId": 1, "eventSequence": 1, "phase": "event" })
+        json!({ "promptTurnId": 1, "eventSequence": 2, "phase": "event" })
     );
 }
 
@@ -1200,6 +1209,64 @@ fn acp_daemon_attached_default_session_persists_and_resumes() {
     assert!(saved.contains("Name a river.") && saved.contains("Name a mountain."));
 }
 
+/// The client owns the sessions it leaves behind: only `session/new`
+/// creates one, and `session/delete` stops its worker and removes its file.
+#[test]
+fn acp_only_session_new_creates_a_session_and_delete_removes_it() {
+    let script = json!({ "engine": "faux", "responses": ["The Nile."] });
+    let mut client = AcpChild::spawn(&["--mode", "acp"], &script);
+    let init = client.request("initialize", &initialize_params());
+    let _ = client.wait_response(init, TIMEOUT);
+    let list = client.request("session/list", &json!({}));
+    let (list_response, _) = client.wait_response(list, TIMEOUT);
+    assert_eq!(list_response["result"], json!({ "sessions": [] }));
+    assert_eq!(live_sessions(&client.socket), Vec::<Value>::new());
+
+    let session_id = new_session(&mut client);
+    assert_prompt_ends_turn(&mut client, &session_id, "Name a river.");
+    let session_file = live_sessions(&client.socket)[0]["sessionFile"]
+        .as_str()
+        .expect("a saved session")
+        .to_string();
+    // The second delete names a session that no longer exists.
+    for _ in 0..2 {
+        let delete = client.request("session/delete", &json!({ "sessionId": session_id }));
+        let (delete_response, _) = client.wait_response(delete, TIMEOUT);
+        assert_eq!(delete_response["result"], json!({}), "{delete_response}");
+    }
+    assert_eq!(live_sessions(&client.socket), Vec::<Value>::new());
+    assert!(!std::path::Path::new(&session_file).exists());
+    assert_ne!(new_session(&mut client), session_id);
+}
+
+#[test]
+fn acp_session_advertises_its_slash_commands_and_answers_them() {
+    let script = json!({ "engine": "faux", "responses": ["unused"] });
+    let mut client = AcpChild::spawn(&["--mode", "acp", "--no-session"], &script);
+    let session_id = initialize_and_new_session(&mut client);
+    let frame = client.wait_frame(TIMEOUT, is_command_list);
+    let names: Vec<&str> = frame["params"]["update"]["availableCommands"]
+        .as_array()
+        .expect("commands")
+        .iter()
+        .filter_map(|command| command["name"].as_str())
+        .collect();
+    assert!(names.contains(&"compact"), "{names:?}");
+    assert!(
+        names.iter().any(|name| name.starts_with("skill:")),
+        "{names:?}"
+    );
+    assert!(!names.contains(&"model"), "{names:?}");
+
+    let updates = assert_prompt_ends_turn(&mut client, &session_id, "/goal status");
+    assert!(
+        updates
+            .iter()
+            .any(|frame| frame["params"]["update"]["content"]["text"] == "No active goal."),
+        "{updates:?}"
+    );
+}
+
 #[test]
 fn acp_session_load_refused_by_a_busy_worker_keeps_the_startup_binding() {
     // Loading a session another client is mid-turn on, with an MCP server,
@@ -1827,7 +1894,7 @@ fn acp_daemon_attached_supervisor_loss_fails_the_prompt() {
         prompt_response["error"],
         json!({
             "code": -32603,
-            "message": "Internal error",
+            "message": "the daemon connection closed mid-request",
             "data": {
                 "details": "the daemon connection closed mid-request",
                 // The lost supervisor link is classified like every other

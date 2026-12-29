@@ -87,10 +87,10 @@ impl crate::mode::Runtime for PrintRuntime {
 }
 
 /// The ACP headless mode (TS main.ts, `useDaemonClient`): ensure a
-/// supervisor is listening (spawning one detached), create the daemon
-/// session the CLI session flags select, and serve the ACP surface over it
-/// until the client disconnects. Any startup failure is an `Error:` exit 1
-/// before the first ACP frame.
+/// supervisor is listening (spawning one detached), and serve the ACP
+/// surface over the daemon session the CLI session flags select until the
+/// client disconnects. An unreachable daemon is an `Error:` exit 1 before
+/// the first ACP frame.
 fn run_acp_mode(options: &RunOptions) -> Result<i32, String> {
     let rt = tokio::runtime::Builder::new_multi_thread()
         .enable_all()

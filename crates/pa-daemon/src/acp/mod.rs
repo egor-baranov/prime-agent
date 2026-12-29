@@ -1,5 +1,6 @@
 //! ACP stdio mode served over a daemon session; see `daemon.rs`.
 
+mod commands;
 mod config_options;
 pub mod daemon;
 mod jsonrpc;
@@ -25,6 +26,7 @@ fn internal_error(id: &Value, details: &str) -> Value {
 }
 
 /// The failed-prompt reply: the nano-rlm #200 `kind`/`retryable` contract.
+/// Clients show `message` to the user, so it carries `details` too.
 /// `kind` is `"model_transport"` for the exhausted model connection family
 /// (`network_error`/`stream_drop`/`timeout` — the one class a host may
 /// re-prompt on) or a context overflow (pa-ai's provider pattern table);
@@ -54,7 +56,7 @@ fn turn_failure_error(id: &Value, failure: &str, details: &str) -> Value {
     jsonrpc::error_response(
         id,
         jsonrpc::INTERNAL_ERROR,
-        "Internal error",
+        details,
         Some(&json!({
             "details": details,
             "kind": kind,
@@ -100,7 +102,9 @@ mod tests {
     /// The error-data view of one failed prompt arm, as the #200 host
     /// contract reads it.
     fn error_data(failure: &str) -> Value {
-        turn_failure_error(&json!(1), failure, "prime-agent turn failed")["error"]["data"].clone()
+        let reply = turn_failure_error(&json!(1), failure, "prime-agent turn failed");
+        assert_eq!(reply["error"]["message"], "prime-agent turn failed");
+        reply["error"]["data"].clone()
     }
 
     #[test]

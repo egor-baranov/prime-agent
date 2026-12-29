@@ -319,13 +319,27 @@ pub struct DaemonAcpOptions {
     pub socket_path: PathBuf,
     pub actual_cwd: PathBuf,
     pub product_version: String,
-    /// The startup `create` built from the CLI session flags.
+    /// The `create` built from the CLI session flags; the first
+    /// `session/new` sends it.
     pub create: DaemonCommand,
 }
 
-/// The daemon session this connection is bound to: the startup create's,
-/// or the saved session a `session/load` opened. Every `session/new`
-/// binds it.
+impl DaemonAcpOptions {
+    /// The session dir the CLI flags select.
+    pub(super) fn session_dir(&self) -> Option<&str> {
+        if let DaemonCommand::Create { config, .. } = &self.create {
+            config.as_ref()?["sessionDir"].as_str()
+        } else {
+            None
+        }
+    }
+}
+
+/// The daemon session this connection is bound to: the one the first
+/// `session/new` created, or the saved session a `session/load` opened. A
+/// later `session/new` hosts it again. Before either, and after its
+/// `session/delete`, `active_session_id` is empty: a client that only
+/// initializes or lists leaves no session behind.
 #[derive(Clone, Default)]
 pub(crate) struct DaemonBinding {
     pub(crate) active_session_id: String,
@@ -338,6 +352,19 @@ pub(crate) struct DaemonBinding {
     /// session ends with the connection.
     pub(crate) client_owned: bool,
     pub(crate) mcp_owner_id: String,
+}
+
+impl DaemonBinding {
+    fn unbound() -> Self {
+        DaemonBinding {
+            mcp_owner_id: uuid::Uuid::new_v4().to_string(),
+            ..Self::default()
+        }
+    }
+
+    fn is_bound(&self) -> bool {
+        !self.active_session_id.is_empty()
+    }
 }
 
 /// The hosted daemon session: the ACP identity, the daemon routing id,
@@ -399,6 +426,21 @@ pub(crate) struct DaemonAcpState {
     pub(crate) mcp_server_names: Vec<String>,
 }
 
+impl DaemonAcpState {
+    /// Drop everything held on a deleted session, so the next
+    /// `session/new` creates another.
+    pub(super) fn forget_session(&mut self, session_id: &str) {
+        self.session
+            .take_if(|hosted| hosted.acp_session_id == session_id);
+        if self.binding.session_id == session_id {
+            self.binding = DaemonBinding::unbound();
+            self.closed_input_pause_id = None;
+            self.closed_input_pause_key = None;
+            self.mcp_server_names.clear();
+        }
+    }
+}
+
 /// Serve the daemon-attached ACP mode until stdin closes. The caller
 /// guarantees the socket answers (the composition spawns a supervisor
 /// when none is listening).
@@ -406,9 +448,8 @@ pub(crate) struct DaemonAcpState {
 /// # Errors
 ///
 /// Returns an error, before any ACP frame is written, when the daemon
-/// socket connect, the startup create, or its attach fails; a daemon that
-/// drops mid-session fails the hosted session's requests instead, exactly
-/// like the TS daemon connection.
+/// socket connect fails; a daemon that drops mid-session fails the hosted
+/// session's requests instead, exactly like the TS daemon connection.
 ///
 /// # Panics
 ///
@@ -433,7 +474,10 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
     });
 
     let link = Arc::new(DaemonLink::connect(&options.socket_path, "acp").await?);
-    let state = Arc::new(Mutex::new(DaemonAcpState::default()));
+    let state = Arc::new(Mutex::new(DaemonAcpState {
+        binding: DaemonBinding::unbound(),
+        ..DaemonAcpState::default()
+    }));
 
     {
         let link = Arc::clone(&link);
@@ -488,7 +532,6 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
             }
         });
     }
-    bind_daemon_session(&link, &state, &options).await?;
 
     // Only the prompt handlers stay owned: EOF aborts them (TS aborts the
     // controller and exits), so the process never waits on a prompt still
@@ -527,10 +570,10 @@ pub async fn run_daemon_attached_acp_mode(options: DaemonAcpOptions) -> anyhow::
         // frame's handler).
         match frame_order_prefix(&incoming, &state).await {
             FrameOrder::Spawn => {
-                // `session/new` and `session/load` settle before the next
+                // The methods that change the binding settle before the next
                 // frame is read, so EOF's teardown always sees the session
                 // and binding they install.
-                if matches!(&incoming, Incoming::Request { method, .. } if method == "session/new" || method == "session/load")
+                if matches!(&incoming, Incoming::Request { method, .. } if matches!(method.as_str(), "session/new" | "session/load" | "session/delete"))
                 {
                     let options_tx = tx.clone();
                     handle_incoming(incoming, &link, &state, &options, options_tx).await;
@@ -851,9 +894,8 @@ async fn admission_target_session_id(
     binding.active_session_id.clone()
 }
 
-/// Create and attach the startup daemon session (TS main.ts, before the
-/// ACP connection serves). A failed attach releases the created session
-/// the way EOF does.
+/// Create and attach the daemon session the CLI flags select. A failed
+/// attach releases the created session the way EOF does.
 async fn bind_daemon_session(
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
@@ -872,11 +914,12 @@ async fn bind_daemon_session(
         session_id: summary_str(&summary, "sessionId"),
         cwd: options.actual_cwd.clone(),
         client_owned,
-        mcp_owner_id: uuid::Uuid::new_v4().to_string(),
+        ..DaemonBinding::unbound()
     };
     state.lock().await.binding = binding.clone();
     if let Err(error) = attach_daemon_session(link, &binding.active_session_id).await {
         teardown(link, state, &binding).await;
+        state.lock().await.binding = DaemonBinding::unbound();
         return Err(error);
     }
     Ok(())
@@ -1148,7 +1191,7 @@ async fn run_background_cell_abort(daemon_session_id: String, link: &Arc<DaemonL
     }
 }
 
-async fn wait_for_session_close(state: &Arc<Mutex<DaemonAcpState>>) {
+pub(super) async fn wait_for_session_close(state: &Arc<Mutex<DaemonAcpState>>) {
     let close_done = { state.lock().await.session_close_done.clone() };
     if let Some(mut done) = close_done {
         let _ = done.wait_for(|finished| *finished).await;
@@ -1412,13 +1455,16 @@ async fn handle_incoming(
             handle_initialize(&id, &params, &options.product_version, &tx);
         }
         "session/new" => {
-            handle_session_new(id, params, link, state, tx).await;
+            handle_session_new(id, params, link, state, options, tx).await;
         }
         "session/load" => {
             super::sessions::handle_session_load(id, params, link, state, options, tx).await;
         }
         "session/list" => {
-            super::sessions::handle_session_list(id, params, link, state, tx).await;
+            super::sessions::handle_session_list(id, params, link, options, tx).await;
+        }
+        "session/delete" => {
+            super::sessions::handle_session_delete(id, params, link, state, options, tx).await;
         }
         "session/set_config_option" => {
             handle_set_config_option(id, params, link, state, tx).await;
@@ -1477,16 +1523,26 @@ fn validate_initialize(id: &Value, params: &Value) -> std::result::Result<(), Va
     }
 }
 
-/// Admit one session over the bound daemon session.
+/// Admit one session over the bound daemon session, creating it first when
+/// the connection has none.
 async fn handle_session_new(
     id: Value,
     params: Value,
     link: &Arc<DaemonLink>,
     state: &Arc<Mutex<DaemonAcpState>>,
+    options: &DaemonAcpOptions,
     tx: producer::FrameSink,
 ) {
     if !reserve_session_slot(&id, state, &tx).await {
         return;
+    }
+    let bound = state.lock().await.binding.is_bound();
+    if !bound {
+        if let Err(error) = bind_daemon_session(link, state, options).await {
+            let error_response = super::internal_error(&id, &format!("{error:#}"));
+            fail_admission(link, state, None, &tx, error_response).await;
+            return;
+        }
     }
     let params = types::NewSessionParams::parse(&params);
     let binding = state.lock().await.binding.clone();
@@ -1854,6 +1910,14 @@ pub(crate) async fn admit_session(
     }
     let _ = tx.send(jsonrpc::response(&id, &result));
     producer.commit_session_new_response().await;
+    // Listing the commands builds the session's skills and prompts, so it
+    // never holds the response.
+    let daemon_session_id = live_attached_daemon_session_id(state, &binding).await;
+    tokio::spawn(super::commands::publish_available_commands(
+        Arc::clone(link),
+        daemon_session_id,
+        producer,
+    ));
 }
 
 /// Answer a failed admission and free the slot. A load that attached
@@ -1882,6 +1946,9 @@ async fn leave_daemon_session(
     state: &Arc<Mutex<DaemonAcpState>>,
     previous: &DaemonBinding,
 ) {
+    if !previous.is_bound() {
+        return;
+    }
     let closed_pause = {
         let mut guard = state.lock().await;
         guard.closed_input_pause_key = None;
@@ -2909,6 +2976,9 @@ async fn teardown(
     state: &Arc<Mutex<DaemonAcpState>>,
     binding: &DaemonBinding,
 ) {
+    if !binding.is_bound() {
+        return;
+    }
     let daemon_session_id = active_daemon_session_id(state, binding).await;
     let hosted = state.lock().await.session.take();
     if let Some(hosted) = hosted.as_ref() {
@@ -2948,6 +3018,15 @@ async fn teardown(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn test_options() -> DaemonAcpOptions {
+        DaemonAcpOptions {
+            socket_path: PathBuf::from("/tmp/acp-test.sock"),
+            actual_cwd: PathBuf::from("/tmp"),
+            product_version: "0.0.0-test".to_string(),
+            create: serde_json::from_value(json!({ "type": "create", "config": {} })).unwrap(),
+        }
+    }
 
     fn hosted_session() -> HostedSession {
         let (sink, _drain) = mpsc::unbounded_channel();
@@ -3060,6 +3139,9 @@ mod tests {
                     DaemonCommand::GetRlmChildren { .. } => {
                         ("get_rlm_children", Some(json!({ "children": [] })), false)
                     }
+                    DaemonCommand::GetCommands { .. } => {
+                        ("get_commands", Some(json!({ "commands": [] })), false)
+                    }
                     DaemonCommand::ReplaceAcpMcpServers { servers, .. } => {
                         installed = servers
                             .as_array()
@@ -3104,12 +3186,20 @@ mod tests {
         handle_session_new(
             json!(1),
             json!({ "mcpServers": [{ "name": "example", "command": "echo", "args": [], "env": [] }] }),
-            &link, &state, tx.clone(),
+            &link, &state, &test_options(), tx.clone(),
         ).await;
         assert!(responses.recv().await.unwrap().get("error").is_some());
         assert_eq!(state.lock().await.mcp_server_names, vec!["example"]);
 
-        handle_session_new(json!(2), json!({ "mcpServers": [] }), &link, &state, tx).await;
+        handle_session_new(
+            json!(2),
+            json!({ "mcpServers": [] }),
+            &link,
+            &state,
+            &test_options(),
+            tx,
+        )
+        .await;
         assert!(responses.recv().await.unwrap().get("result").is_some());
         assert!(state.lock().await.mcp_server_names.is_empty());
         drop(link);
@@ -4070,7 +4160,15 @@ mod tests {
             let link = Arc::clone(&fake.link);
             let state = Arc::clone(&state);
             async move {
-                handle_session_new(json!(11), json!({ "mcpServers": [] }), &link, &state, tx).await;
+                handle_session_new(
+                    json!(11),
+                    json!({ "mcpServers": [] }),
+                    &link,
+                    &state,
+                    &test_options(),
+                    tx,
+                )
+                .await;
             }
         });
 
@@ -4633,7 +4731,15 @@ mod tests {
             let link = Arc::clone(&fake.link);
             let state = Arc::clone(&state);
             async move {
-                handle_session_new(json!(10), json!({ "mcpServers": [] }), &link, &state, tx).await;
+                handle_session_new(
+                    json!(10),
+                    json!({ "mcpServers": [] }),
+                    &link,
+                    &state,
+                    &test_options(),
+                    tx,
+                )
+                .await;
             }
         });
 
@@ -4772,13 +4878,7 @@ mod tests {
             let link = Arc::clone(&fake1.link);
             let state = Arc::clone(&state1);
             async move {
-                let opts = DaemonAcpOptions {
-                    socket_path: PathBuf::from("/tmp/acp-test.sock"),
-                    actual_cwd: PathBuf::from("/tmp"),
-                    product_version: "0.0.0-test".to_string(),
-                    create: serde_json::from_value(json!({ "type": "create", "config": {} }))
-                        .unwrap(),
-                };
+                let opts = test_options();
                 crate::acp::sessions::open_saved_session(
                     &json!(1),
                     "saved-1",
@@ -4861,13 +4961,7 @@ mod tests {
             let link = Arc::clone(&fake2.link);
             let state = Arc::clone(&state2);
             async move {
-                let opts = DaemonAcpOptions {
-                    socket_path: PathBuf::from("/tmp/acp-test.sock"),
-                    actual_cwd: PathBuf::from("/tmp"),
-                    product_version: "0.0.0-test".to_string(),
-                    create: serde_json::from_value(json!({ "type": "create", "config": {} }))
-                        .unwrap(),
-                };
+                let opts = test_options();
                 crate::acp::sessions::open_saved_session(
                     &json!(2),
                     "saved-1",
@@ -5069,13 +5163,7 @@ mod tests {
             let link = Arc::clone(&fake.link);
             let state = Arc::clone(&state_arc);
             async move {
-                let opts = DaemonAcpOptions {
-                    socket_path: PathBuf::from("/tmp/acp-test.sock"),
-                    actual_cwd: PathBuf::from("/tmp"),
-                    product_version: "0.0.0-test".to_string(),
-                    create: serde_json::from_value(json!({ "type": "create", "config": {} }))
-                        .unwrap(),
-                };
+                let opts = test_options();
                 crate::acp::sessions::open_saved_session(
                     &json!(3),
                     "saved-chain",

@@ -7,6 +7,8 @@
 //! `agent_begin/end`, `session_action_update`) map to nothing, exactly like
 //! the TS switch's default arm.
 
+use pa_core::session_engine::session_commands::AUTONOMOUS_STATUS_CUSTOM_TYPE;
+use pa_types::slash_commands::SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE;
 use serde::Deserialize as _;
 use serde_json::{json, Value};
 
@@ -46,12 +48,16 @@ impl WireMappingState {
         }
     }
 
-    fn start_assistant_message(&mut self) -> String {
+    fn next_message_id(&mut self) -> String {
         self.next_assistant_message_sequence += 1;
-        let id = format!(
+        format!(
             "prime-agent-assistant-{}",
             self.next_assistant_message_sequence
-        );
+        )
+    }
+
+    fn start_assistant_message(&mut self) -> String {
+        let id = self.next_message_id();
         self.active_assistant_message_id = Some(id.clone());
         id
     }
@@ -183,6 +189,11 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                             cost: None,
                         });
                     }
+                } else if let Some(text) = command_result_text(message) {
+                    updates.push(AcpSessionUpdate::AgentMessageChunk {
+                        message_id: state.next_message_id(),
+                        content: TextBlock::new(text),
+                    });
                 }
             }
             updates
@@ -355,7 +366,7 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
         }
         "compaction_end" => {
             let result = event.get("result");
-            vec![AcpSessionUpdate::SessionInfoUpdate {
+            let mut updates = vec![AcpSessionUpdate::SessionInfoUpdate {
                 meta: prime_agent_meta(&PrimeAgentSessionMeta {
                     compaction: Some(PrimeAgentCompactionMeta {
                         tokens_before: result
@@ -368,7 +379,18 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
                     }),
                     ..Default::default()
                 }),
-            }]
+            }];
+            // A skipped `/compact` records no result row: this message is
+            // its only answer.
+            if event["reason"] == "manual" && event["errorSeverity"] == "warning" {
+                if let Some(skipped) = event["errorMessage"].as_str() {
+                    updates.push(AcpSessionUpdate::AgentMessageChunk {
+                        message_id: state.next_message_id(),
+                        content: TextBlock::new(skipped),
+                    });
+                }
+            }
+            updates
         }
         "rlm_child_update" => {
             let child = event.get("child");
@@ -484,6 +506,20 @@ pub fn wire_updates(event: &Value, state: &mut WireMappingState) -> Vec<AcpSessi
         }
         _ => Vec::new(),
     }
+}
+
+/// The text of a displayed slash-command result row: a command that runs no
+/// model turn (`/goal status`) answers only through this row.
+fn command_result_text(message: &Value) -> Option<String> {
+    let is_result = matches!(
+        message["customType"].as_str(),
+        Some(SESSION_SLASH_COMMAND_RESULT_CUSTOM_TYPE | AUTONOMOUS_STATUS_CUSTOM_TYPE)
+    );
+    if message["role"] != "custom" || !is_result || message["display"] == false {
+        return None;
+    }
+    let content = pa_types::ai::UserContent::deserialize(&message["content"]).ok()?;
+    Some(content.text()).filter(|text| !text.is_empty())
 }
 
 /// The synthetic tool-call id of a user-level bash run:
@@ -1100,6 +1136,49 @@ mod tests {
                 { "mimeType": "image/png", "path": "/tmp/a.png", "bytes": 4 },
                 { "mimeType": "video/mp4", "path": "/tmp/clip.mp4", "bytes": 4 },
             ])
+        );
+    }
+
+    #[test]
+    fn command_results_and_skipped_compactions_answer_in_the_message_stream() {
+        let row = |custom_type: &str, display: bool| {
+            json!({ "type": "message_end", "message": {
+                "role": "custom", "customType": custom_type, "content": "No active goal.", "display": display,
+            } })
+        };
+        let compaction = |reason: &str| {
+            json!({
+                "type": "compaction_end", "reason": reason,
+                "errorMessage": "Session is too short to compact", "errorSeverity": "warning",
+            })
+        };
+        let mut state = WireMappingState::default();
+        let mut answers = |event: &Value| -> Vec<String> {
+            wire_updates(event, &mut state)
+                .into_iter()
+                .filter_map(|update| match update {
+                    AcpSessionUpdate::AgentMessageChunk { content, .. } => Some(content.text),
+                    _ => None,
+                })
+                .collect()
+        };
+        assert_eq!(
+            [
+                answers(&row("session_slash_command_result", true)),
+                answers(&row("autonomous_status", true)),
+                answers(&row("session_slash_command", true)),
+                answers(&row("session_slash_command_result", false)),
+                answers(&compaction("manual")),
+                answers(&compaction("threshold")),
+            ],
+            [
+                vec!["No active goal.".to_string()],
+                vec!["No active goal.".to_string()],
+                vec![],
+                vec![],
+                vec!["Session is too short to compact".to_string()],
+                vec![],
+            ]
         );
     }
 }

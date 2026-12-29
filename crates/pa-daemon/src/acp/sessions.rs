@@ -1,4 +1,4 @@
-//! ACP `session/list` and `session/load` over the daemon's saved-session
+//! ACP `session/list`, `session/load` and `session/delete` over the daemon's saved-session
 //! catalog. The ACP session id is the prime-agent session id, so the ids
 //! `session/new`, `session/list` and `session/load` report round-trip.
 
@@ -12,7 +12,8 @@ use tokio::sync::Mutex;
 use super::daemon::{
     admit_session, attach_daemon_session, create_daemon_session, detach_daemon_session,
     reserve_session_slot, resolve_attached_daemon_session, resolve_session_mcp_servers,
-    summary_str, DaemonAcpOptions, DaemonAcpState, DaemonBinding, DaemonLink,
+    summary_str, wait_for_session_close, DaemonAcpOptions, DaemonAcpState, DaemonBinding,
+    DaemonLink,
 };
 use super::jsonrpc;
 use super::producer::FrameSink;
@@ -28,12 +29,11 @@ pub(super) async fn handle_session_list(
     id: Value,
     params: Value,
     link: &Arc<DaemonLink>,
-    state: &Arc<Mutex<DaemonAcpState>>,
+    options: &DaemonAcpOptions,
     tx: FrameSink,
 ) {
-    let active_session_id = state.lock().await.binding.active_session_id.clone();
     let cursor = params.get("cursor").and_then(Value::as_str);
-    let page = match saved_sessions(link, &active_session_id, Some(LIST_PAGE_FILES), cursor).await {
+    let page = match saved_sessions(link, options, Some(LIST_PAGE_FILES), cursor).await {
         Ok(page) => page,
         Err(error) => {
             let _ = tx.send(super::internal_error(&id, &error.to_string()));
@@ -81,34 +81,49 @@ fn session_info(row: &Value) -> Option<Value> {
     Some(info)
 }
 
-/// The `list_saved_sessions` response data, addressed by the bound
-/// session (its session dir).
+/// The `list_saved_sessions` response data for the session dir the CLI
+/// flags select.
 async fn saved_sessions(
     link: &Arc<DaemonLink>,
-    active_session_id: &str,
+    options: &DaemonAcpOptions,
     limit: Option<u64>,
     cursor: Option<&str>,
 ) -> anyhow::Result<Value> {
-    let response = link
-        .request(DaemonCommand::ListSavedSessions {
+    request_data(
+        link,
+        DaemonCommand::ListSavedSessions {
             id: None,
-            active_session_id: Some(active_session_id.to_string()),
-            cwd: None,
-            session_dir: None,
+            active_session_id: None,
+            cwd: Some(options.actual_cwd.display().to_string()),
+            session_dir: options.session_dir().map(str::to_string),
             scope: Value::Null,
             limit,
             cursor: cursor.map(str::to_string),
             include_passive_children: None,
             root_session_file: None,
             rest: Map::default(),
-        })
-        .await?;
+        },
+    )
+    .await
+}
+
+/// Send one command and return its response data; a refusal is an error.
+async fn request_data(link: &Arc<DaemonLink>, command: DaemonCommand) -> anyhow::Result<Value> {
+    let response = link.request(command).await?;
     if !response.success {
         anyhow::bail!(response
             .error
             .unwrap_or_else(|| "unknown error".to_string()));
     }
     Ok(response.data.unwrap_or(Value::Null))
+}
+
+/// The row of a `sessions` listing whose `key` is `session_id`.
+fn row_with<'a>(listing: &'a Value, key: &str, session_id: &str) -> Option<&'a Value> {
+    listing["sessions"]
+        .as_array()?
+        .iter()
+        .find(|row| row[key].as_str() == Some(session_id))
 }
 
 /// `session/load`: open the saved session the id names, bind the
@@ -159,15 +174,10 @@ pub(super) async fn open_saved_session(
 ) -> Result<(DaemonBinding, Vec<Value>), Value> {
     let internal = |error: anyhow::Error| super::internal_error(id, &format!("{error:#}"));
     let bound = state.lock().await.binding.clone();
-    let catalog = saved_sessions(link, &bound.active_session_id, None, None)
+    let catalog = saved_sessions(link, options, None, None)
         .await
         .map_err(internal)?;
-    let Some(row) = catalog["sessions"]
-        .as_array()
-        .into_iter()
-        .flatten()
-        .find(|row| row["id"].as_str() == Some(session_id))
-    else {
+    let Some(row) = row_with(&catalog, "id", session_id) else {
         return Err(jsonrpc::error_response(
             id,
             jsonrpc::INVALID_PARAMS,
@@ -236,6 +246,86 @@ pub(super) async fn open_saved_session(
     }
 }
 
+/// `session/delete`: stop the session's worker and delete its file. An
+/// unknown session succeeds; a session that is working is refused.
+pub(super) async fn handle_session_delete(
+    id: Value,
+    params: Value,
+    link: &Arc<DaemonLink>,
+    state: &Arc<Mutex<DaemonAcpState>>,
+    options: &DaemonAcpOptions,
+    tx: FrameSink,
+) {
+    let session_id = params["sessionId"].as_str().unwrap_or_default();
+    let reply = match delete_session(session_id, link, state, options).await {
+        Ok(()) => jsonrpc::response(&id, &json!({})),
+        Err(error) => super::internal_error(&id, &format!("{error:#}")),
+    };
+    let _ = tx.send(reply);
+}
+
+async fn delete_session(
+    session_id: &str,
+    link: &Arc<DaemonLink>,
+    state: &Arc<Mutex<DaemonAcpState>>,
+    options: &DaemonAcpOptions,
+) -> anyhow::Result<()> {
+    wait_for_session_close(state).await;
+    let listing = request_data(
+        link,
+        DaemonCommand::List {
+            id: None,
+            all: None,
+            cwd: None,
+            session_dir: None,
+            include_client_owned: Some(true),
+            rest: Map::default(),
+        },
+    )
+    .await?;
+    let session_path = if let Some(live) = row_with(&listing, "sessionId", session_id) {
+        if live["isStreaming"] == true {
+            anyhow::bail!("The session is working; cancel its prompt before deleting it");
+        }
+        request_data(
+            link,
+            DaemonCommand::Kill {
+                id: None,
+                active_session_id: summary_str(live, "activeSessionId"),
+                rest: Map::default(),
+            },
+        )
+        .await?;
+        state.lock().await.forget_session(session_id);
+        live["sessionFile"].as_str().map(str::to_string)
+    } else {
+        let catalog = saved_sessions(link, options, None, None).await?;
+        row_with(&catalog, "id", session_id)
+            .and_then(|row| row["path"].as_str())
+            .map(str::to_string)
+    };
+    let Some(session_path) = session_path else {
+        return Ok(());
+    };
+    let deleted = request_data(
+        link,
+        DaemonCommand::DeleteSavedSession {
+            id: None,
+            active_session_id: None,
+            session_path,
+            rest: Map::default(),
+        },
+    )
+    .await?;
+    if deleted["ok"] != true {
+        anyhow::bail!(
+            "Failed to delete the session: {}",
+            deleted["error"].as_str().unwrap_or("unknown error")
+        );
+    }
+    Ok(())
+}
+
 /// Wait for any in-flight (including chained B -> C) re-host attaches for a
 /// failed `session/load` while keeping `pending_load_active_session_id` tracked
 /// so concurrent `session_binding` frames keep updating it, then clear the slot
@@ -286,24 +376,18 @@ async fn fetch_history(
     link: &Arc<DaemonLink>,
     active_session_id: &str,
 ) -> anyhow::Result<Vec<Value>> {
-    let response = link
-        .request(DaemonCommand::GetMessages {
+    let data = request_data(
+        link,
+        DaemonCommand::GetMessages {
             id: None,
             active_session_id: active_session_id.to_string(),
             page: None,
             capabilities: None,
             rest: Map::default(),
-        })
-        .await?;
-    if !response.success {
-        anyhow::bail!(response
-            .error
-            .unwrap_or_else(|| "unknown error".to_string()));
-    }
-    Ok(response
-        .data
-        .and_then(|data| data.get("messages").and_then(Value::as_array).cloned())
-        .unwrap_or_default())
+        },
+    )
+    .await?;
+    Ok(data["messages"].as_array().cloned().unwrap_or_default())
 }
 
 /// The stored conversation as `session/update`s, in order. User text is
@@ -329,6 +413,7 @@ pub(super) fn history_updates(
                 continue;
             }
             Some("assistant") => assistant_events(message),
+            Some("custom") => vec![json!({ "type": "message_end", "message": message })],
             Some("toolResult") => vec![json!({
                 "type": "tool_execution_end",
                 "toolCallId": message["toolCallId"],

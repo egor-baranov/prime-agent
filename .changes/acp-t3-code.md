@@ -1,0 +1,1 @@
+- ACP clients such as T3 Code now list Prime Agent's slash commands and skills, can run `/compact`, see command results and the reason a turn failed, and can delete sessions; probing or resuming over ACP no longer leaves empty sessions running.
