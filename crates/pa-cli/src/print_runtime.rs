@@ -110,7 +110,7 @@ async fn acp_mode_main(options: &RunOptions) -> Result<i32, String> {
     // would target the TypeScript default socket and treat the schema
     // mismatch as a stale daemon).
     let socket_path = crate::config::resolve_daemon_socket_path(options.daemon_socket.as_deref());
-    crate::interactive_mode::ensure_daemon_running(&socket_path, &options.config.cwd)
+    crate::interactive_mode::ensure_daemon_running_in_own_scope(&socket_path, &options.config.cwd)
         .await
         .map_err(|error| format!("{error:#}"))?;
     let (actual_cwd, create) = headless_daemon_create(options)?;

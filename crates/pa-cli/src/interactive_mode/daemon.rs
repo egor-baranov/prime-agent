@@ -19,6 +19,15 @@ const DAEMON_SHUTDOWN_WAIT_MS: u64 = 5_000;
 /// the timeout error are unchanged.
 const DAEMON_PROBE_INTERVAL_MS: u64 = 1;
 
+/// Which systemd scope the spawned supervisor runs in.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DaemonScope {
+    /// The caller's.
+    Inherited,
+    /// Its own.
+    Own,
+}
+
 enum DaemonProbe {
     Absent,
     Current,
@@ -60,13 +69,35 @@ pub(crate) fn is_current_daemon(hello: &serde_json::Value) -> bool {
 /// daemon refuses replacement, the supervisor cannot be spawned, or no
 /// current daemon starts before the startup timeout.
 pub async fn ensure_daemon_running(socket_path: &Path, spawn_cwd: &Path) -> Result<()> {
+    replace_or_spawn_daemon(socket_path, spawn_cwd, DaemonScope::Inherited).await
+}
+
+/// [`ensure_daemon_running`] for a client whose host may stop the client's
+/// whole systemd scope when it is done with it: the daemon serves every
+/// other client too, so it is spawned into a scope of its own. Without a
+/// systemd user manager it is spawned like any other.
+///
+/// # Errors
+/// See [`ensure_daemon_running`].
+pub(crate) async fn ensure_daemon_running_in_own_scope(
+    socket_path: &Path,
+    spawn_cwd: &Path,
+) -> Result<()> {
+    replace_or_spawn_daemon(socket_path, spawn_cwd, DaemonScope::Own).await
+}
+
+async fn replace_or_spawn_daemon(
+    socket_path: &Path,
+    spawn_cwd: &Path,
+    scope: DaemonScope,
+) -> Result<()> {
     match probe_daemon(socket_path).await {
         DaemonProbe::Current => return Ok(()),
         DaemonProbe::Stale(client) => shutdown_stale_daemon(*client, socket_path).await?,
         DaemonProbe::Absent => {}
     }
     let exe = std::env::current_exe().context("resolve the prime-agent executable")?;
-    ensure_daemon_running_with(&exe, socket_path, spawn_cwd).await
+    spawn_daemon(&exe, socket_path, spawn_cwd, scope).await
 }
 
 /// [`ensure_daemon_running`] with an explicit supervisor executable (the
@@ -80,6 +111,15 @@ pub async fn ensure_daemon_running_with(
     socket_path: &Path,
     spawn_cwd: &Path,
 ) -> Result<()> {
+    spawn_daemon(exe, socket_path, spawn_cwd, DaemonScope::Inherited).await
+}
+
+async fn spawn_daemon(
+    exe: &Path,
+    socket_path: &Path,
+    spawn_cwd: &Path,
+    scope: DaemonScope,
+) -> Result<()> {
     match probe_daemon(socket_path).await {
         DaemonProbe::Current => return Ok(()),
         DaemonProbe::Stale(client) => {
@@ -89,7 +129,13 @@ pub async fn ensure_daemon_running_with(
         }
         DaemonProbe::Absent => {}
     }
-    spawn_supervisor_detached(socket_path, spawn_cwd, exe)?;
+    let mut scoped = match scope {
+        DaemonScope::Own => spawn_supervisor_in_own_scope(socket_path, spawn_cwd, exe),
+        DaemonScope::Inherited => None,
+    };
+    if scoped.is_none() {
+        spawn_supervisor_detached(socket_path, spawn_cwd, exe)?;
+    }
     let deadline = Instant::now() + Duration::from_millis(DAEMON_STARTUP_TIMEOUT_MS);
     loop {
         match probe_daemon(socket_path).await {
@@ -100,6 +146,15 @@ pub async fn ensure_daemon_running_with(
                 client.close();
             }
             DaemonProbe::Absent => {}
+        }
+        // `systemd-run` exits without running the daemon when no user
+        // manager answers it.
+        if scoped
+            .as_mut()
+            .is_some_and(|child| matches!(child.try_wait(), Ok(Some(_))))
+        {
+            scoped = None;
+            spawn_supervisor_detached(socket_path, spawn_cwd, exe)?;
         }
         if Instant::now() > deadline {
             return Err(anyhow!(
@@ -171,7 +226,43 @@ async fn wait_for_socket_gone(socket_path: &Path) -> bool {
 /// Spawn a detached supervisor on `socket_path` (the child outlives this
 /// CLI).
 fn spawn_supervisor_detached(socket_path: &Path, spawn_cwd: &Path, exe: &Path) -> Result<()> {
-    let mut command = Command::new(exe);
+    spawn_supervisor(Command::new(exe), socket_path, spawn_cwd)
+        .with_context(|| format!("spawn the Prime Agent daemon on {}", socket_path.display()))?;
+    Ok(())
+}
+
+/// [`spawn_supervisor_detached`] through `systemd-run --scope`, which moves
+/// itself into a new scope and then becomes the daemon. `None` when it
+/// cannot be started.
+#[cfg(target_os = "linux")]
+fn spawn_supervisor_in_own_scope(
+    socket_path: &Path,
+    spawn_cwd: &Path,
+    exe: &Path,
+) -> Option<std::process::Child> {
+    let mut command = Command::new("systemd-run");
+    command
+        .args(["--user", "--scope", "--quiet", "--collect"])
+        .args(["--description", "Prime Agent daemon", "--"])
+        .arg(exe);
+    spawn_supervisor(command, socket_path, spawn_cwd).ok()
+}
+
+#[cfg(not(target_os = "linux"))]
+fn spawn_supervisor_in_own_scope(
+    _socket_path: &Path,
+    _spawn_cwd: &Path,
+    _exe: &Path,
+) -> Option<std::process::Child> {
+    None
+}
+
+/// Append the daemon arguments to `command` and spawn it detached.
+fn spawn_supervisor(
+    mut command: Command,
+    socket_path: &Path,
+    spawn_cwd: &Path,
+) -> std::io::Result<std::process::Child> {
     command
         .args(["--mode", "daemon", "--daemon-socket"])
         .arg(socket_path)
@@ -188,8 +279,5 @@ fn spawn_supervisor_detached(socket_path: &Path, spawn_cwd: &Path, exe: &Path) -
     pa_core::platform::process::set_new_session(&mut command);
     #[cfg(not(unix))]
     pa_core::platform::process::set_new_process_group(&mut command);
-    command
-        .spawn()
-        .with_context(|| format!("spawn the Prime Agent daemon on {}", socket_path.display()))?;
-    Ok(())
+    command.spawn()
 }

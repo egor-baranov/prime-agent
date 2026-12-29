@@ -1,0 +1,1 @@
+- Fixed closing one ACP client (such as a T3 Code thread) stopping the shared daemon, and every other session with it, on Linux hosts that run each client in its own systemd scope.

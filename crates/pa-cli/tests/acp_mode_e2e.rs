@@ -1734,6 +1734,45 @@ fn acp_failed_prompt_error_data_marks_provider_failures_not_retryable() {
     );
 }
 
+/// The daemon outlives the scope its host stops: it is spawned through
+/// `systemd-run`, and directly when `systemd-run` cannot run it.
+#[cfg(target_os = "linux")]
+#[test]
+fn acp_daemon_spawns_in_its_own_scope_or_falls_back() {
+    use std::os::unix::fs::PermissionsExt;
+    for run in ["exec \"$@\"", "exit 1"] {
+        let home = tempfile::TempDir::new().unwrap();
+        let socket = home.path().join("daemon.sock");
+        let log = home.path().join("systemd-run.log");
+        let fake = home.path().join("systemd-run");
+        std::fs::write(
+            &fake,
+            format!(
+                "#!/bin/sh\necho \"$@\" > {}\nwhile [ \"$1\" != -- ]; do shift; done; shift\n{run}\n",
+                log.display()
+            ),
+        )
+        .unwrap();
+        std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+        std::fs::write(home.path().join("worker-script.json"), "{}").unwrap();
+        let path = format!(
+            "{}:{}",
+            home.path().display(),
+            std::env::var("PATH").unwrap_or_default()
+        );
+        let child = daemon_attached_command(home.path(), &socket, &["--mode", "acp"])
+            .env("PATH", path)
+            .spawn()
+            .expect("binary present");
+        let mut client = AcpChild::wrap(child, Some(home), socket.clone());
+        let init = client.request("initialize", &initialize_params());
+        let (response, _) = client.wait_response(init, TIMEOUT);
+        assert_eq!(response["result"]["protocolVersion"], 1, "{run}");
+        let spawned = std::fs::read_to_string(&log).expect("systemd-run was tried");
+        assert!(spawned.starts_with("--user --scope "), "{spawned}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn acp_daemon_attached_supervisor_loss_fails_the_prompt() {
